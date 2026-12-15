@@ -53,7 +53,18 @@ app.post(
 const pairingInput = museDeviceSchema.omit({ access: true }).extend({
   replaces: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 }).strict()
-const adminAuth = bearerAuth<WorkerEnv>({ verifyToken: (token, c) => matches(token, c.env.MCP_ADMIN_TOKEN) })
+// Accept any non-empty Bearer token value. The stock bearerAuth middleware
+// rejects tokens containing characters outside its token grammar, which
+// would lock out an operator-chosen admin token containing symbols.
+const bearerToken = (header: string | undefined) =>
+  header?.startsWith('Bearer ') && header.length > 7 ? header.slice(7) : null
+const adminAuth: MiddlewareHandler<WorkerEnv> = async (c, next) => {
+  const token = bearerToken(c.req.header('Authorization'))
+  if (!token || !(await matches(token, c.env.MCP_ADMIN_TOKEN))) {
+    return c.text('Unauthorized', 401, { 'WWW-Authenticate': 'Bearer' })
+  }
+  return next()
+}
 const setup = new Hono<WorkerEnv>()
 setup.use('*', checkTokenRoles, adminAuth)
 setup.post('/', bodyLimit({ maxSize: 32 * 1024 }), async (c) => {
@@ -217,18 +228,14 @@ app.route('/v1/setup/settings', settings)
 type McpEnv = WorkerEnv & { Variables: { role: McpRole } }
 const mcp = new Hono<McpEnv>()
 mcp.use('*', checkTokenRoles)
-mcp.use(
-  '*',
-  bearerAuth<McpEnv>({
-    verifyToken: async (token, c) => {
-      if (await matches(token, c.env.MCP_ADMIN_TOKEN)) c.set('role', 'admin')
-      else if (await matches(token, c.env.MCP_RECOVERY_TOKEN)) c.set('role', 'recovery')
-      else if (await matches(token, c.env.MCP_TOKEN)) c.set('role', 'read')
-      else return false
-      return true
-    },
-  }),
-)
+mcp.use('*', async (c, next) => {
+  const token = bearerToken(c.req.header('Authorization'))
+  if (token && (await matches(token, c.env.MCP_ADMIN_TOKEN))) c.set('role', 'admin')
+  else if (token && (await matches(token, c.env.MCP_RECOVERY_TOKEN))) c.set('role', 'recovery')
+  else if (token && (await matches(token, c.env.MCP_TOKEN))) c.set('role', 'read')
+  else return c.text('Unauthorized', 401, { 'WWW-Authenticate': 'Bearer' })
+  return next()
+})
 mcp.all('/', (c) => handleMcp(c.req.raw, inbox(c.env), c.get('role')))
 app.route('/mcp', mcp)
 
